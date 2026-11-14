@@ -88,21 +88,40 @@ public sealed class ComplianceRuntimeCheck : MonoBehaviour
         Check(content > Screen.width * Screen.height / 20, context + " : contenu effectivement rendu");
         Check(escaped == 0, context + " : aucun pixel du jeu ni du HUD hors du cadre rouge"
             + (escaped == 0 ? "" : " (" + escaped + " pixels hors cadre)"));
+        // Probe the composited HUD, not just its declared rectangle: rotating
+        // an offset GUI group used to move the scores away from the panel.
+        Rect panel = PinballHud.ScorePanelRect;
+        Color header = new Color(.08f, .31f, .42f);
+        bool aligned = true;
+        foreach (float y in new[] { .08f, .5f, .92f })
+        {
+            int xPixel = Mathf.Clamp(Mathf.RoundToInt(panel.xMax - panel.width * .03f), 0, Screen.width - 1);
+            int yPixel = Mathf.Clamp(Mathf.RoundToInt(Screen.height - (panel.y + panel.height * y)), 0, Screen.height - 1);
+            Color pixel = pixels[yPixel * Screen.width + xPixel];
+            aligned &= Mathf.Abs(pixel.r - header.r) < .03f && Mathf.Abs(pixel.g - header.g) < .03f
+                && Mathf.Abs(pixel.b - header.b) < .03f;
+        }
+        Check(aligned, context + " : bandeau des scores aligné sur toute la hauteur du cadre");
     }
     void CheckDisplay(string context)
     {
         Rect display = PinballHud.DisplayRect;
         Rect expected = new Rect(Screen.width * .045f, Screen.height * .14f, Screen.width * .95f, Screen.height * .72f);
-        Check(Mathf.Abs(display.x - expected.x) < 1 && Mathf.Abs(display.y - expected.y) < 1
-            && Mathf.Abs(display.width - expected.width) < 1 && Mathf.Abs(display.height - expected.height) < 1,
+        Check(Contains(expected, display) && Mathf.Abs(display.center.x - expected.center.x) < 1
+            && Mathf.Abs(display.center.y - expected.center.y) < 1
+            && (Mathf.Abs(display.width - expected.width) < 1 || Mathf.Abs(display.height - expected.height) < 1),
             context + " : affichage contenu dans les limites rouges");
         Camera camera = Camera.main;
         Rect pixels = camera.pixelRect;
         Rect cameraGuiRect = new Rect(pixels.x, Screen.height - pixels.yMax, pixels.width, pixels.height);
         Check(Contains(display, cameraGuiRect) && Mathf.Abs(cameraGuiRect.xMin - display.xMin) < 1
             && Mathf.Abs(cameraGuiRect.yMin - display.yMin) < 1 && Mathf.Abs(cameraGuiRect.height - display.height) < 1
-            && Mathf.Abs(cameraGuiRect.width - display.width * PinballHud.PlayfieldHeight / 1920f) < 1,
+            && Mathf.Abs(cameraGuiRect.xMax - PinballHud.ScorePanelRect.xMin) < 1,
             context + " : caméra inscrite dans la zone réservée au jeu");
+        Rect panel = PinballHud.ScorePanelRect;
+        Check(Mathf.Abs(panel.yMin - display.yMin) < 1 && Mathf.Abs(panel.yMax - display.yMax) < 1
+            && Mathf.Abs(panel.xMax - display.xMax) < 1 && Mathf.Abs(panel.width / panel.height - 440f / 1080f) < .001f,
+            context + " : scores accolés au jeu sans bande vide en bas");
         Check(Mathf.Abs(camera.rect.x - PinballHud.GameViewport.x) < .001f
             && Mathf.Abs(camera.rect.y - PinballHud.GameViewport.y) < .001f
             && Mathf.Abs(camera.rect.width - PinballHud.GameViewport.width) < .001f
@@ -120,22 +139,41 @@ public sealed class ComplianceRuntimeCheck : MonoBehaviour
         foreach (Renderer renderer in FindObjectsByType<Renderer>(FindObjectsSortMode.None))
         {
             if (!renderer.enabled || !renderer.gameObject.activeInHierarchy) continue;
-            // Falling snow is intentionally clipped by the camera as it moves.
-            if (renderer.GetComponentInParent<Snowfall3D>() != null) continue;
+            // The snow base and scenery are deliberately cropped at the frame.
+            // Every part of the playable table must remain fully visible.
+            if (!renderer.transform.IsChildOf(playfield.transform)) continue;
             Bounds bounds = renderer.bounds;
-            bool fits = true;
-            for (int i = 0; i < 8; i++)
+            Vector3[] corners;
+            if (renderer is LineRenderer line)
             {
-                Vector3 corner = new Vector3((i & 1) == 0 ? bounds.min.x : bounds.max.x,
-                    (i & 2) == 0 ? bounds.min.y : bounds.max.y, (i & 4) == 0 ? bounds.min.z : bounds.max.z);
+                // LineRenderer culling bounds can extend beyond its visible
+                // caps. Check the actual ribbon before reporting a cut rail.
+                var mesh = new Mesh();
+                line.BakeMesh(mesh, camera, false);
+                corners = mesh.vertices.Select(vertex => line.transform.TransformPoint(vertex)).ToArray();
+                Destroy(mesh);
+            }
+            else
+            {
+                corners = new Vector3[8];
+                for (int i = 0; i < corners.Length; i++)
+                    corners[i] = new Vector3((i & 1) == 0 ? bounds.min.x : bounds.max.x,
+                        (i & 2) == 0 ? bounds.min.y : bounds.max.y, (i & 4) == 0 ? bounds.min.z : bounds.max.z);
+            }
+            bool fits = true;
+            foreach (Vector3 corner in corners)
+            {
                 Vector3 projected = camera.WorldToViewportPoint(corner);
                 fits &= projected.z > 0 && projected.x >= -.001f && projected.x <= 1.001f
                     && projected.y >= -.001f && projected.y <= 1.001f;
             }
             if (!fits) clipped.Add(renderer.name);
         }
-        Check(clipped.Count == 0, context + " : plateau, rails, batteurs, lanceur et décor entièrement visibles"
+        Check(clipped.Count == 0, context + " : plateau, rails, batteurs et lanceur entièrement visibles"
             + (clipped.Count == 0 ? "" : " (hors cadre : " + string.Join(", ", clipped) + ")"));
+        Renderer table = GameObject.Find("Plateau").GetComponent<Renderer>();
+        Vector3 end = camera.WorldToViewportPoint(new Vector3(table.bounds.center.x, table.bounds.center.y, table.bounds.min.z));
+        Check(Mathf.Abs(end.x) < .001f, context + " : espace après la fin du plateau coupé");
     }
     static bool Contains(Rect outer, Rect inner)
     {

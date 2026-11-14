@@ -9,6 +9,7 @@ public sealed class PinballHud : MonoBehaviour
     public static readonly Rect SafeFrame = new Rect(.045f, .14f, .95f, .72f);
     public static Rect DisplayRect { get; private set; }
     public static Rect GameViewport { get; private set; }
+    public static Rect ScorePanelRect { get; private set; }
     Camera gameCamera;
     Camera backgroundCamera;
     AutoBallController ball;
@@ -81,34 +82,45 @@ public sealed class PinballHud : MonoBehaviour
 
     void UpdateLayout()
     {
-        DisplayRect = new Rect(Screen.width * SafeFrame.x, Screen.height * SafeFrame.y,
+        Rect available = new Rect(Screen.width * SafeFrame.x, Screen.height * SafeFrame.y,
             Screen.width * SafeFrame.width, Screen.height * SafeFrame.height);
-        GameViewport = new Rect(SafeFrame.x, 1 - SafeFrame.yMax,
-            SafeFrame.width * PlayfieldHeight / 1920f, SafeFrame.height);
         if (gameCamera == null) return;
-        gameCamera.rect = GameViewport;
-        // Fit every level once in the same world frame. Resizing only changes
-        // the camera projection, never the table, colliders or scenery scale.
-        float aspect = DisplayRect.width * PlayfieldHeight / 1920f / Mathf.Max(1, DisplayRect.height);
-        gameCamera.aspect = aspect;
         Vector3 right = gameCamera.transform.right, up = gameCamera.transform.up;
         Vector3 extent = contentBounds.extents;
         float halfWidth = Mathf.Abs(right.x) * extent.x + Mathf.Abs(right.y) * extent.y + Mathf.Abs(right.z) * extent.z;
         float halfHeight = Mathf.Abs(up.x) * extent.x + Mathf.Abs(up.y) * extent.y + Mathf.Abs(up.z) * extent.z;
-        gameCamera.orthographicSize = Mathf.Max(halfHeight, halfWidth / aspect) + .3f;
+        float aspect = halfWidth / Mathf.Max(.01f, halfHeight);
+        // Fit one compact rectangle: no extra strip below the field or HUD.
+        float panelAspect = 440f / 1080f;
+        float height = Mathf.Min(available.height, available.width / (aspect + panelAspect));
+        float width = height * (aspect + panelAspect);
+        DisplayRect = new Rect(available.center.x - width * .5f, available.center.y - height * .5f, width, height);
+        ScorePanelRect = new Rect(DisplayRect.x + height * aspect, DisplayRect.y, height * panelAspect, height);
+        GameViewport = new Rect(DisplayRect.x / Screen.width, 1 - DisplayRect.yMax / Screen.height,
+            height * aspect / Screen.width, height / Screen.height);
+        gameCamera.rect = GameViewport;
+        gameCamera.aspect = aspect;
+        gameCamera.orthographicSize = halfHeight;
         Vector3 offset = contentBounds.center - gameCamera.transform.position;
         gameCamera.transform.position += right * Vector3.Dot(offset, right) + up * Vector3.Dot(offset, up);
     }
 
     void MeasureContent()
     {
-        // Includes the launcher, drain and all four decors, even inactive ones.
-        contentBounds = new Bounds(new Vector3(0, .5f, -.4f), new Vector3(10.6f, 1, 18.6f));
-        foreach (Renderer renderer in FindObjectsByType<Renderer>(FindObjectsInactive.Include, FindObjectsSortMode.None))
+        // Use the rectangular base as the crop, not the protruding scenery.
+        // All four levels share this base and retain the same camera frame.
+        contentBounds = new Bounds(new Vector3(0, -.6f, 3), new Vector3(16, .65f, 32));
+        GameObject foundation = GameObject.Find("Socle du diorama");
+        if (foundation != null && foundation.TryGetComponent(out Renderer foundationRenderer))
+            contentBounds = foundationRenderer.bounds;
+        // The snow base continues behind the drain. Crop at the table edge,
+        // keeping the launcher and both flippers while removing that empty end.
+        GameObject table = GameObject.Find("Plateau");
+        if (table != null && table.TryGetComponent(out Renderer tableRenderer))
         {
-            if (!renderer.enabled) continue;
-            if (renderer.gameObject.activeInHierarchy || renderer.GetComponentInParent<ThemeLevelController>(true) != null)
-                contentBounds.Encapsulate(renderer.bounds);
+            Vector3 min = contentBounds.min;
+            min.z = tableRenderer.bounds.min.z;
+            contentBounds.SetMinMax(min, contentBounds.max);
         }
     }
 
@@ -172,19 +184,16 @@ public sealed class PinballHud : MonoBehaviour
         if (game == null) return;
         if (text == null) text = new GUIStyle(GUI.skin.label) { wordWrap = true, padding = new RectOffset(0, 0, 0, 0) };
         Matrix4x4 previous = GUI.matrix;
-        GUI.BeginGroup(DisplayRect);
-        float fieldWidth = DisplayRect.width * PlayfieldHeight / 1920f;
-        float panelWidth = DisplayRect.width - fieldWidth;
-        Fill(new Rect(fieldWidth, 0, panelWidth, DisplayRect.height), frost);
-        float panelScale = Mathf.Min(DisplayRect.height / 1080f, panelWidth / 440f);
-        float panelRight = fieldWidth + (panelWidth + 440 * panelScale) * .5f;
-        float panelTop = (DisplayRect.height - 1080 * panelScale) * .5f;
+        float panelScale = ScorePanelRect.height / 1080f;
 
         // The player faces the left edge of the physical cabinet. Rotate the
         // right score panel with the same orientation as the playfield, while
         // keeping it fully inside its own 440-pixel column.
-        GUI.matrix = previous * Matrix4x4.TRS(new Vector3(panelRight, panelTop, 0),
+        // Transform in screen coordinates BEFORE opening the local clip group.
+        // Rotating inside an offset group also rotates its origin in IMGUI.
+        GUI.matrix = previous * Matrix4x4.TRS(new Vector3(ScorePanelRect.xMax, ScorePanelRect.y, 0),
             Quaternion.Euler(0, 0, 90), new Vector3(panelScale, panelScale, 1));
+        GUI.BeginGroup(new Rect(0, 0, 1080, 440));
         Fill(new Rect(0, 0, 1080, 440), frost);
         Fill(new Rect(0, 0, 1080, 76), lake);
         Label(30, 20, 685, 42, "SCORES", 31, Color.white, true);
@@ -209,9 +218,12 @@ public sealed class PinballHud : MonoBehaviour
         }
         Label(765, 390, 280, 25, "Bumper : 100 points", 18, slate);
         Label(765, 415, 280, 20, "Cible : 50 points", 18, slate);
+        GUI.EndGroup();
+        float fieldWidth = ScorePanelRect.x - DisplayRect.x;
         float fieldScale = Mathf.Min(fieldWidth / PlayfieldHeight, DisplayRect.height / 1080f);
-        GUI.matrix = previous * Matrix4x4.TRS(new Vector3((fieldWidth - PlayfieldHeight * fieldScale) * .5f,
-            (DisplayRect.height - 1080 * fieldScale) * .5f, 0), Quaternion.identity, new Vector3(fieldScale, fieldScale, 1));
+        GUI.matrix = previous * Matrix4x4.TRS(new Vector3(DisplayRect.x + (fieldWidth - PlayfieldHeight * fieldScale) * .5f,
+            DisplayRect.y + (DisplayRect.height - 1080 * fieldScale) * .5f, 0), Quaternion.identity, new Vector3(fieldScale, fieldScale, 1));
+        GUI.BeginGroup(new Rect(0, 0, PlayfieldHeight, 1080));
         string status = game.State == PinballGameController.GameState.Ready ? "PRÊT À JOUER" : game.State == PinballGameController.GameState.GameOver ? "PARTIE TERMINÉE" : ball.WaitingForLaunch ? "BILLE SUIVANTE" : "";
         if (status.Length > 0)
         {
@@ -221,7 +233,7 @@ public sealed class PinballHud : MonoBehaviour
             Label(322, 865, 835, 38, prompt, 26, ice);
             Label(322, 915, 835, 28, "A ou flèche gauche : gauche     D ou flèche droite : droite", 19, Color.white);
         }
-        GUI.matrix = previous;
         GUI.EndGroup();
+        GUI.matrix = previous;
     }
 }
