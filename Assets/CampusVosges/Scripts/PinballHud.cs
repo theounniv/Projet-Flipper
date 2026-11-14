@@ -1,18 +1,18 @@
 using UnityEngine;
 
 // The player stands at the LEFT edge of the 1920x1080 cabinet screen.
-// Draw a 1080x1920 player-facing canvas, rotated clockwise onto that screen.
-// The HUD always fills the physical display: it must never add letterbox borders.
+// Keep the playfield and player-facing HUD inside the cabinet's marked frame.
 public sealed class PinballHud : MonoBehaviour
 {
-    // The game area reaches the score panel directly at native pixel 1480.
-    // Keeping the same boundary for the camera and HUD removes the empty strip.
     public const float PlayfieldHeight = 1480f;
+    // Normalized from the red frame in the reference Game view (GUI coordinates).
+    public static readonly Rect SafeFrame = new Rect(.045f, .14f, .95f, .72f);
     public static Rect DisplayRect { get; private set; }
     public static Rect GameViewport { get; private set; }
     Camera gameCamera;
+    Camera backgroundCamera;
     AutoBallController ball;
-    bool treesFramed;
+    Bounds contentBounds;
     Material realisticTreeMaterial;
     readonly Color navy = new Color(.045f, .10f, .15f);
     readonly Color ice = new Color(.61f, .85f, .91f);
@@ -24,17 +24,30 @@ public sealed class PinballHud : MonoBehaviour
     void Awake()
     {
         gameCamera = Camera.main;
-        if (gameCamera != null) gameCamera.orthographicSize = 11.3f;
         ball = FindFirstObjectByType<AutoBallController>();
         HideBottomBranding();
         ApplyRealisticTreeTexture();
         ApplyNaturalSnowTexture();
+        MeasureContent();
+        if (gameCamera != null)
+        {
+            // Clear the margins too, including after a Game view resize.
+            backgroundCamera = new GameObject("Fond du cadre de jeu").AddComponent<Camera>();
+            backgroundCamera.depth = gameCamera.depth - 1;
+            backgroundCamera.cullingMask = 0;
+            backgroundCamera.clearFlags = CameraClearFlags.SolidColor;
+            backgroundCamera.backgroundColor = gameCamera.backgroundColor;
+        }
+        UpdateLayout();
         Snowfall3D.Install(gameCamera);
 #if !UNITY_EDITOR
         // The cabinet is displayed on one dedicated screen. FullScreenWindow is
         // borderless on Windows and preserves the 1920 x 1080 player layout.
-        Screen.fullScreenMode = FullScreenMode.FullScreenWindow;
-        Screen.fullScreen = true;
+        if (!System.Array.Exists(System.Environment.GetCommandLineArgs(), arg => arg == "--verify"))
+        {
+            Screen.fullScreenMode = FullScreenMode.FullScreenWindow;
+            Screen.fullScreen = true;
+        }
 #endif
     }
 
@@ -64,61 +77,45 @@ public sealed class PinballHud : MonoBehaviour
         }
     }
 
-    void LateUpdate()
+    void LateUpdate() => UpdateLayout();
+
+    void UpdateLayout()
     {
-        // Use the entire physical display. The game area ends exactly where the
-        // score panel starts, so no empty vertical strip remains between them.
-        DisplayRect = new Rect(0, 0, Screen.width, Screen.height);
-        GameViewport = new Rect(0, 0, PlayfieldHeight / 1920f, 1);
-        if (gameCamera != null) gameCamera.rect = GameViewport;
-        if (!treesFramed && gameCamera != null)
+        DisplayRect = new Rect(Screen.width * SafeFrame.x, Screen.height * SafeFrame.y,
+            Screen.width * SafeFrame.width, Screen.height * SafeFrame.height);
+        GameViewport = new Rect(SafeFrame.x, 1 - SafeFrame.yMax,
+            SafeFrame.width * PlayfieldHeight / 1920f, SafeFrame.height);
+        if (gameCamera == null) return;
+        gameCamera.rect = GameViewport;
+        // Fit every level once in the same world frame. Resizing only changes
+        // the camera projection, never the table, colliders or scenery scale.
+        float aspect = DisplayRect.width * PlayfieldHeight / 1920f / Mathf.Max(1, DisplayRect.height);
+        gameCamera.aspect = aspect;
+        Vector3 right = gameCamera.transform.right, up = gameCamera.transform.up;
+        Vector3 extent = contentBounds.extents;
+        float halfWidth = Mathf.Abs(right.x) * extent.x + Mathf.Abs(right.y) * extent.y + Mathf.Abs(right.z) * extent.z;
+        float halfHeight = Mathf.Abs(up.x) * extent.x + Mathf.Abs(up.y) * extent.y + Mathf.Abs(up.z) * extent.z;
+        gameCamera.orthographicSize = Mathf.Max(halfHeight, halfWidth / aspect) + .3f;
+        Vector3 offset = contentBounds.center - gameCamera.transform.position;
+        gameCamera.transform.position += right * Vector3.Dot(offset, right) + up * Vector3.Dot(offset, up);
+    }
+
+    void MeasureContent()
+    {
+        // Includes the launcher, drain and all four decors, even inactive ones.
+        contentBounds = new Bounds(new Vector3(0, .5f, -.4f), new Vector3(10.6f, 1, 18.6f));
+        foreach (Renderer renderer in FindObjectsByType<Renderer>(FindObjectsInactive.Include, FindObjectsSortMode.None))
         {
-            FitTreesInsideCameraFrame();
-            treesFramed = true;
+            if (!renderer.enabled) continue;
+            if (renderer.gameObject.activeInHierarchy || renderer.GetComponentInParent<ThemeLevelController>(true) != null)
+                contentBounds.Encapsulate(renderer.bounds);
         }
     }
 
-    // Keep the Vosges trees, but ensure their full rendered bounds remain in
-    // the camera frame instead of being cut at the top, bottom, or sides.
-    void FitTreesInsideCameraFrame()
+    void OnDestroy()
     {
-        const float margin = .035f;
-        foreach (Transform tree in FindObjectsByType<Transform>(FindObjectsInactive.Include, FindObjectsSortMode.None))
-        {
-            if (tree.name != "Sapin enneigé" || !tree.gameObject.activeInHierarchy) continue;
-            var renderers = tree.GetComponentsInChildren<Renderer>();
-            if (renderers.Length == 0) continue;
-            Bounds bounds = renderers[0].bounds;
-            foreach (Renderer renderer in renderers) bounds.Encapsulate(renderer.bounds);
-
-            Vector3[] corners =
-            {
-                new Vector3(bounds.min.x, bounds.min.y, bounds.min.z), new Vector3(bounds.min.x, bounds.min.y, bounds.max.z),
-                new Vector3(bounds.min.x, bounds.max.y, bounds.min.z), new Vector3(bounds.min.x, bounds.max.y, bounds.max.z),
-                new Vector3(bounds.max.x, bounds.min.y, bounds.min.z), new Vector3(bounds.max.x, bounds.min.y, bounds.max.z),
-                new Vector3(bounds.max.x, bounds.max.y, bounds.min.z), new Vector3(bounds.max.x, bounds.max.y, bounds.max.z)
-            };
-            float minX = 1, maxX = 0, minY = 1, maxY = 0;
-            foreach (Vector3 corner in corners)
-            {
-                Vector3 point = gameCamera.WorldToViewportPoint(corner);
-                minX = Mathf.Min(minX, point.x); maxX = Mathf.Max(maxX, point.x);
-                minY = Mathf.Min(minY, point.y); maxY = Mathf.Max(maxY, point.y);
-            }
-            float allowedWidth = 1 - margin * 2, allowedHeight = 1 - margin * 2;
-            float width = maxX - minX, height = maxY - minY;
-            if (width > allowedWidth || height > allowedHeight)
-            {
-                float scale = Mathf.Min(allowedWidth / width, allowedHeight / height);
-                tree.localScale *= scale;
-                continue;
-            }
-            float offsetX = minX < margin ? margin - minX : maxX > 1 - margin ? 1 - margin - maxX : 0;
-            float offsetY = minY < margin ? margin - minY : maxY > 1 - margin ? 1 - margin - maxY : 0;
-            float worldHeight = gameCamera.orthographicSize * 2;
-            float worldWidth = worldHeight * gameCamera.aspect;
-            tree.position += gameCamera.transform.right * (offsetX * worldWidth) + gameCamera.transform.up * (offsetY * worldHeight);
-        }
+        if (backgroundCamera != null) Destroy(backgroundCamera.gameObject);
+        if (realisticTreeMaterial != null) Destroy(realisticTreeMaterial);
     }
 
     // Replaces the old geometric cones with a textured snow-covered crown.
@@ -135,8 +132,8 @@ public sealed class PinballHud : MonoBehaviour
 
         foreach (Transform tree in FindObjectsByType<Transform>(FindObjectsInactive.Include, FindObjectsSortMode.None))
         {
-            if (tree.name != "Sapin enneigé" || !tree.gameObject.activeInHierarchy) continue;
-            foreach (Renderer renderer in tree.GetComponentsInChildren<Renderer>()) renderer.enabled = false;
+            if (tree.name != "Sapin enneigé") continue;
+            foreach (Renderer renderer in tree.GetComponentsInChildren<Renderer>(true)) renderer.enabled = false;
             var crown = GameObject.CreatePrimitive(PrimitiveType.Quad);
             crown.name = "Feuillage réaliste enneigé";
             crown.transform.SetParent(tree, false);
@@ -174,16 +171,20 @@ public sealed class PinballHud : MonoBehaviour
         var game = PinballGameController.Instance;
         if (game == null) return;
         if (text == null) text = new GUIStyle(GUI.skin.label) { wordWrap = true, padding = new RectOffset(0, 0, 0, 0) };
-        float scaleX = Screen.width / 1920f;
-        float scaleY = Screen.height / 1080f;
         Matrix4x4 previous = GUI.matrix;
-        GUI.matrix = previous * Matrix4x4.Scale(new Vector3(scaleX, scaleY, 1));
+        GUI.BeginGroup(DisplayRect);
+        float fieldWidth = DisplayRect.width * PlayfieldHeight / 1920f;
+        float panelWidth = DisplayRect.width - fieldWidth;
+        Fill(new Rect(fieldWidth, 0, panelWidth, DisplayRect.height), frost);
+        float panelScale = Mathf.Min(DisplayRect.height / 1080f, panelWidth / 440f);
+        float panelRight = fieldWidth + (panelWidth + 440 * panelScale) * .5f;
+        float panelTop = (DisplayRect.height - 1080 * panelScale) * .5f;
 
         // The player faces the left edge of the physical cabinet. Rotate the
         // right score panel with the same orientation as the playfield, while
         // keeping it fully inside its own 440-pixel column.
-        Matrix4x4 landscapeMatrix = GUI.matrix;
-        GUI.matrix = landscapeMatrix * Matrix4x4.TRS(new Vector3(1920, 0, 0), Quaternion.Euler(0, 0, 90), Vector3.one);
+        GUI.matrix = previous * Matrix4x4.TRS(new Vector3(panelRight, panelTop, 0),
+            Quaternion.Euler(0, 0, 90), new Vector3(panelScale, panelScale, 1));
         Fill(new Rect(0, 0, 1080, 440), frost);
         Fill(new Rect(0, 0, 1080, 76), lake);
         Label(30, 20, 685, 42, "SCORES", 31, Color.white, true);
@@ -208,7 +209,9 @@ public sealed class PinballHud : MonoBehaviour
         }
         Label(765, 390, 280, 25, "Bumper : 100 points", 18, slate);
         Label(765, 415, 280, 20, "Cible : 50 points", 18, slate);
-        GUI.matrix = landscapeMatrix;
+        float fieldScale = Mathf.Min(fieldWidth / PlayfieldHeight, DisplayRect.height / 1080f);
+        GUI.matrix = previous * Matrix4x4.TRS(new Vector3((fieldWidth - PlayfieldHeight * fieldScale) * .5f,
+            (DisplayRect.height - 1080 * fieldScale) * .5f, 0), Quaternion.identity, new Vector3(fieldScale, fieldScale, 1));
         string status = game.State == PinballGameController.GameState.Ready ? "PRÊT À JOUER" : game.State == PinballGameController.GameState.GameOver ? "PARTIE TERMINÉE" : ball.WaitingForLaunch ? "BILLE SUIVANTE" : "";
         if (status.Length > 0)
         {
@@ -219,5 +222,6 @@ public sealed class PinballHud : MonoBehaviour
             Label(322, 915, 835, 28, "A ou flèche gauche : gauche     D ou flèche droite : droite", 19, Color.white);
         }
         GUI.matrix = previous;
+        GUI.EndGroup();
     }
 }

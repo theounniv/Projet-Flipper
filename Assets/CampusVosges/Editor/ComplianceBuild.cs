@@ -7,6 +7,13 @@ using UnityEngine;
 
 public static class ComplianceBuild
 {
+    // Validate and compile the delivered scene without rebuilding its geometry.
+    public static void VerifyAndBuild()
+    {
+        Validate();
+        CampusSceneBuilder.BuildWindowsDemo();
+    }
+
     public static void Build()
     {
         CampusSceneBuilder.Build();

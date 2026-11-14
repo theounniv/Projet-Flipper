@@ -57,8 +57,128 @@ public sealed class ComplianceRuntimeCheck : MonoBehaviour
     IEnumerator Shot(string name)
     {
         yield return new WaitForEndOfFrame();
+        CheckDisplayPixels(name);
         ScreenCapture.CaptureScreenshot(Path.Combine(folder, name + ".png"));
         yield return null;
+    }
+    void CheckDisplayPixels(string context)
+    {
+        // Read the final composited frame, including IMGUI: camera bounds alone
+        // would not detect a score panel or a Start message escaping the frame.
+        var image = new Texture2D(Screen.width, Screen.height, TextureFormat.RGB24, false);
+        image.ReadPixels(new Rect(0, 0, Screen.width, Screen.height), 0, 0);
+        image.Apply();
+        Color32[] pixels = image.GetPixels32();
+        Color32 background = pixels[0];
+        Rect display = PinballHud.DisplayRect;
+        Rect allowed = new Rect(display.x - 2, Screen.height - display.yMax - 2, display.width + 4, display.height + 4);
+        int escaped = 0, content = 0;
+        for (int y = 0; y < Screen.height; y++)
+        {
+            for (int x = 0; x < Screen.width; x++)
+            {
+                Color32 pixel = pixels[y * Screen.width + x];
+                bool differs = Mathf.Abs(pixel.r - background.r) > 2 || Mathf.Abs(pixel.g - background.g) > 2
+                    || Mathf.Abs(pixel.b - background.b) > 2;
+                if (!differs) continue;
+                if (allowed.Contains(new Vector2(x, y))) content++; else escaped++;
+            }
+        }
+        Destroy(image);
+        Check(content > Screen.width * Screen.height / 20, context + " : contenu effectivement rendu");
+        Check(escaped == 0, context + " : aucun pixel du jeu ni du HUD hors du cadre rouge"
+            + (escaped == 0 ? "" : " (" + escaped + " pixels hors cadre)"));
+    }
+    void CheckDisplay(string context)
+    {
+        Rect display = PinballHud.DisplayRect;
+        Rect expected = new Rect(Screen.width * .045f, Screen.height * .14f, Screen.width * .95f, Screen.height * .72f);
+        Check(Mathf.Abs(display.x - expected.x) < 1 && Mathf.Abs(display.y - expected.y) < 1
+            && Mathf.Abs(display.width - expected.width) < 1 && Mathf.Abs(display.height - expected.height) < 1,
+            context + " : affichage contenu dans les limites rouges");
+        Camera camera = Camera.main;
+        Rect pixels = camera.pixelRect;
+        Rect cameraGuiRect = new Rect(pixels.x, Screen.height - pixels.yMax, pixels.width, pixels.height);
+        Check(Contains(display, cameraGuiRect) && Mathf.Abs(cameraGuiRect.xMin - display.xMin) < 1
+            && Mathf.Abs(cameraGuiRect.yMin - display.yMin) < 1 && Mathf.Abs(cameraGuiRect.height - display.height) < 1
+            && Mathf.Abs(cameraGuiRect.width - display.width * PinballHud.PlayfieldHeight / 1920f) < 1,
+            context + " : caméra inscrite dans la zone réservée au jeu");
+        Check(Mathf.Abs(camera.rect.x - PinballHud.GameViewport.x) < .001f
+            && Mathf.Abs(camera.rect.y - PinballHud.GameViewport.y) < .001f
+            && Mathf.Abs(camera.rect.width - PinballHud.GameViewport.width) < .001f
+            && Mathf.Abs(camera.rect.height - PinballHud.GameViewport.height) < .001f,
+            context + " : cadrage et viewport utilisent les mêmes limites");
+        Check(Mathf.Abs(camera.aspect - pixels.width / pixels.height) < .001f,
+            context + " : proportions du plateau conservées");
+
+        // All eight corners matter: checking only the centre would miss clipped
+        // rails, launcher and flipper tips at a narrow screen aspect ratio.
+        GameObject playfield = GameObject.Find("02 - Plateau et repères visuels");
+        Check(playfield != null, context + " : plateau trouvé pour contrôler son cadrage");
+        if (playfield == null) return;
+        var clipped = new List<string>();
+        foreach (Renderer renderer in FindObjectsByType<Renderer>(FindObjectsSortMode.None))
+        {
+            if (!renderer.enabled || !renderer.gameObject.activeInHierarchy) continue;
+            // Falling snow is intentionally clipped by the camera as it moves.
+            if (renderer.GetComponentInParent<Snowfall3D>() != null) continue;
+            Bounds bounds = renderer.bounds;
+            bool fits = true;
+            for (int i = 0; i < 8; i++)
+            {
+                Vector3 corner = new Vector3((i & 1) == 0 ? bounds.min.x : bounds.max.x,
+                    (i & 2) == 0 ? bounds.min.y : bounds.max.y, (i & 4) == 0 ? bounds.min.z : bounds.max.z);
+                Vector3 projected = camera.WorldToViewportPoint(corner);
+                fits &= projected.z > 0 && projected.x >= -.001f && projected.x <= 1.001f
+                    && projected.y >= -.001f && projected.y <= 1.001f;
+            }
+            if (!fits) clipped.Add(renderer.name);
+        }
+        Check(clipped.Count == 0, context + " : plateau, rails, batteurs, lanceur et décor entièrement visibles"
+            + (clipped.Count == 0 ? "" : " (hors cadre : " + string.Join(", ", clipped) + ")"));
+    }
+    static bool Contains(Rect outer, Rect inner)
+    {
+        const float tolerance = 1f;
+        return inner.xMin >= outer.xMin - tolerance && inner.xMax <= outer.xMax + tolerance
+            && inner.yMin >= outer.yMin - tolerance && inner.yMax <= outer.yMax + tolerance;
+    }
+    IEnumerator CheckReturn(string label, Vector3 position, Vector3 velocity, string expectedContact)
+    {
+        // Use the actual scene colliders and production FixedUpdate. Each case
+        // begins in unobstructed space and must make the requested contact.
+        ball.PrepareBall(0);
+        if (!game.CanPlay) game.StartOrLaunch(); else ball.LaunchBall();
+        body.position = position;
+        body.linearVelocity = velocity;
+        body.angularVelocity = Vector3.zero;
+        body.WakeUp();
+        var probe = ball.GetComponent<ComplianceContactProbe>();
+        if (probe == null) probe = ball.gameObject.AddComponent<ComplianceContactProbe>();
+        probe.Contacts.Clear();
+        float started = Time.time;
+        bool descending = false, reachedFlippers = false;
+        Vector3 lastPosition = position, lastVelocity = velocity;
+        while (Time.time - started < 5f && ball.InPlay)
+        {
+            yield return new WaitForFixedUpdate();
+            lastPosition = body.position; lastVelocity = body.linearVelocity;
+            CheckFinite(lastPosition);
+            descending |= lastVelocity.z < -1f && lastPosition.z < position.z - .4f;
+            if (lastPosition.z <= -5.8f)
+            {
+                reachedFlippers = lastPosition.x >= -3.4f && lastPosition.x <= 2.8f;
+                break;
+            }
+        }
+        Debug.Log("RETURN " + label + " duration=" + (Time.time - started).ToString("F2")
+            + " position=" + lastPosition + " velocity=" + lastVelocity
+            + " contacts=" + string.Join(", ", probe.Contacts));
+        Check(probe.Contacts.Any(name => name.StartsWith(expectedContact, StringComparison.Ordinal)),
+            label + " : contact physique réel avec " + expectedContact);
+        Check(descending && reachedFlippers && ball.InPlay,
+            label + " : retour vers les batteurs en moins de cinq secondes, sans sortie latérale");
+        ball.PrepareBall(0);
     }
     IEnumerator Start()
     {
@@ -68,12 +188,8 @@ public sealed class ComplianceRuntimeCheck : MonoBehaviour
         var theme = FindFirstObjectByType<ThemeLevelController>();
         keyboard = InputSystem.AddDevice<Keyboard>();
         report.date = DateTime.UtcNow.ToString("O"); report.resolution = Screen.width + "x" + Screen.height;
-        Check(PinballHud.DisplayRect.width == Screen.width && PinballHud.DisplayRect.height == Screen.height, "Affichage sans bordure : le jeu occupe tout l'écran");
-        Check(Camera.main.rect.x == 0 && Camera.main.rect.y == 0 && Camera.main.rect.height == 1, "Viewport du plateau aligné sur l'écran complet");
-        Check(Mathf.Abs(Camera.main.rect.width - 1480f / 1920f) < .001f, "Plateau agrandi jusqu'au panneau des scores, sans bande vide");
-        Check(Mathf.Abs(Camera.main.orthographicSize - 11.3f) < .01f, "Flipper entier visible avec un cadrage adapté");
+        CheckDisplay("Accueil");
         Check(game.State == PinballGameController.GameState.Ready && !ball.InPlay, "Attente de Start, aucune démonstration automatique");
-        Check(Mathf.Abs(Camera.main.aspect - PinballHud.PlayfieldHeight / 1080) < .02f, "Viewport paysage et panneau séparé");
         var left = FindFirstObjectByType<LeftFlipperController>(); var right = FindFirstObjectByType<RightFlipperController>();
         Check(Camera.main.WorldToViewportPoint(left.transform.position).x < .4f && Camera.main.WorldToViewportPoint(right.transform.position).x < .4f, "Les deux batteurs sont à gauche de l'écran");
         if (Environment.GetCommandLineArgs().Contains("--reload-check"))
@@ -145,6 +261,8 @@ public sealed class ComplianceRuntimeCheck : MonoBehaviour
             Check(game.Level == i + 1 && theme.CurrentLevel == i, "Seuil de score : niveau " + (i + 1));
             Check(theme.transform.Cast<Transform>().Count(t => t.gameObject.activeSelf) == 1, "Un seul décor actif au niveau " + (i + 1));
             ball.PrepareBall(0); ball.LaunchBall();
+            yield return null;
+            CheckDisplay("Niveau " + (i + 1));
             yield return Shot("0" + (i + 2) + "-niveau-" + (i + 1));
             ball.PrepareBall(0);
         }
@@ -163,6 +281,17 @@ public sealed class ComplianceRuntimeCheck : MonoBehaviour
         Check(!ball.InPlay && game.State == PinballGameController.GameState.GameOver, "Pas de redémarrage automatique après la fin");
         yield return Press(Key.Enter);
         Check(game.Score == 0 && game.Balls == 3 && game.Level == 1 && theme.CurrentLevel == 0 && ball.InPlay, "Rejouer remet score, billes et décor à zéro");
+
+        // Both walls, both faces of each segmented target bank, and both lower
+        // deflectors must return a freely moving ball into the flipper corridor.
+        yield return CheckReturn("Rail gauche", new Vector3(-4.35f, .52f, 0), Vector3.left * 6, "Collision rail");
+        yield return CheckReturn("Rail droit / séparation du lanceur", new Vector3(3.55f, .52f, 0), Vector3.right * 6, "Collision rail");
+        yield return CheckReturn("Cibles gauches, côté intérieur", new Vector3(-2.75f, .52f, 5.5f), Vector3.left * 6, "Cible");
+        yield return CheckReturn("Cibles gauches, côté extérieur", new Vector3(-3.95f, .52f, 5.5f), Vector3.right * 6, "Cible");
+        yield return CheckReturn("Cibles droites, côté intérieur", new Vector3(2.25f, .52f, 5.5f), Vector3.right * 6, "Cible");
+        yield return CheckReturn("Cibles droites, côté extérieur", new Vector3(3.45f, .52f, 5.5f), Vector3.left * 6, "Cible");
+        yield return CheckReturn("Déflecteur gauche", new Vector3(-2.45f, .52f, -4.8f), Vector3.left * 6, "Déflecteur");
+        yield return CheckReturn("Déflecteur droit", new Vector3(1.95f, .52f, -4.8f), Vector3.right * 6, "Déflecteur");
 
         // Real-time unattended soak: flippers are driven through the same input actions.
         float end = Time.time + 15;
@@ -200,7 +329,14 @@ public sealed class ComplianceRuntimeCheck : MonoBehaviour
         File.WriteAllText(Path.Combine(folder, name), JsonUtility.ToJson(report, true));
         Application.Quit(report.failed.Count == 0 ? 0 : 1);
     }
-    void Update() { if (!complete && Time.realtimeSinceStartup > 95) { report.failed.Add("Délai de test dépassé"); Finish("runtime-results.json"); } }
+    void Update() { if (!complete && Time.realtimeSinceStartup > 180) { report.failed.Add("Délai de test dépassé"); Finish("runtime-results.json"); } }
     void OnDestroy() { Application.logMessageReceived -= OnLog; }
+}
+
+// Installed only by --verify; observing contacts leaves normal physics intact.
+public sealed class ComplianceContactProbe : MonoBehaviour
+{
+    public readonly HashSet<string> Contacts = new HashSet<string>();
+    void OnCollisionEnter(Collision collision) => Contacts.Add(collision.collider.name);
 }
 #endif
